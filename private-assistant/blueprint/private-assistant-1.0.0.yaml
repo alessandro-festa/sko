@@ -1,0 +1,516 @@
+# Private Assistant – Sensitive Data 1.0.0
+#
+# A private RAG assistant over confidential documents. Everything runs in one
+# namespace on your own GPU cluster, models included:
+#   vllm        SUSE vLLM serving Qwen3-8B (chat, "model-a") and
+#               Qwen3-Embedding-0.6B (embeddings, "embedding-model")
+#   milvus      vector store on cluster storage
+#   litellm     AI gateway: Presidio PII masking + prompt-injection guardrail;
+#               also deploys Microsoft Presidio (extraResources)
+#   open-webui  chat and document upload; also deploys the egress
+#               NetworkPolicy (extraResources)
+#
+# All charts are the unmodified SUSE catalog charts.
+#
+# Before installing: create the litellm-credentials Secret in the target
+# namespace (scripts/secrets.sh). Apply on the management cluster:
+#   kubectl apply -f blueprint/private-assistant-1.0.0.yaml
+apiVersion: ai-factory.suse.com/v1alpha1
+kind: Blueprint
+metadata:
+  name: private-assistant-sensitive-data-1-0-0
+  labels:
+    ai-factory.suse.com/blueprint-name: private-assistant-sensitive-data
+    ai-factory.suse.com/blueprint-version: 1.0.0
+spec:
+  source: Custom
+  displayName: Private Assistant – Sensitive Data
+  version: 1.0.0
+  description: |-
+    A private RAG assistant over confidential documents. Open WebUI (chat and
+    document upload), Milvus (vectors on cluster storage), LiteLLM (AI gateway)
+    and SUSE vLLM (Qwen3-8B chat + Qwen3-Embedding-0.6B) from the SUSE catalog,
+    all in one namespace on your GPU cluster.
+
+    Privacy built in:
+      - PII guardrail: Microsoft Presidio masks personal data before the model sees it
+      - Prompt-injection guardrail on the gateway
+      - Network policy blocking all external egress from the app pods
+      - Web search, telemetry, update checks and public sign-up off
+
+    Before installing: create the litellm-credentials Secret in the target
+    namespace (PROXY_MASTER_KEY, LITELLM_SALT_KEY, UI_USERNAME, UI_PASSWORD).
+  components:
+  # ---------------------------------------------------------------- models
+  - chartRepo: application-collection
+    chartName: vllm
+    chartVersion: 0.1.10
+    vendor: suse
+    releaseName: models
+    targetNamespace: private-assistant
+    values:
+      servingEngineSpec:
+        runtimeClassName: nvidia
+        strategy:
+          type: Recreate
+        # Sized for one 80 GB-class GPU shared by both models (GPU time-slicing),
+        # or one GPU per model. Lower gpuMemoryUtilization on smaller GPUs.
+        modelSpec:
+        - name: chat
+          registry: dp.apps.rancher.io
+          repository: containers/vllm-openai
+          tag: 0.19.0-5.20
+          modelURL: Qwen/Qwen3-8B
+          replicaCount: 1
+          requestCPU: 2
+          requestMemory: 16Gi
+          requestGPU: 1
+          pvcStorage: 40Gi
+          vllmConfig:
+            maxModelLen: 32768
+            gpuMemoryUtilization: 0.45
+            extraArgs:
+            - --served-model-name
+            - model-a
+            - --reasoning-parser
+            - qwen3
+        - name: embed
+          registry: dp.apps.rancher.io
+          repository: containers/vllm-openai
+          tag: 0.19.0-5.20
+          modelURL: Qwen/Qwen3-Embedding-0.6B
+          replicaCount: 1
+          requestCPU: 1
+          requestMemory: 8Gi
+          requestGPU: 1
+          pvcStorage: 10Gi
+          vllmConfig:
+            runner: pooling
+            convert: embed
+            maxModelLen: 8192
+            gpuMemoryUtilization: 0.1
+            extraArgs:
+            - --served-model-name
+            - embedding-model
+      routerSpec:
+        enableRouter: true
+        serviceType: ClusterIP
+  # ---------------------------------------------------------------- vectors
+  - chartRepo: application-collection
+    chartName: milvus
+    chartVersion: 5.0.25
+    vendor: suse
+    releaseName: milvus
+    targetNamespace: private-assistant
+    values:
+      # Fixed name: Open WebUI points at http://milvus:19530.
+      fullnameOverride: milvus
+      cluster:
+        enabled: false
+      standalone:
+        replicas: 1
+        messageQueue: woodpecker
+        persistence:
+          enabled: true
+          mountPath: /var/lib/milvus
+          persistentVolumeClaim:
+            accessModes: ReadWriteOnce
+            size: 20Gi
+      streaming:
+        enabled: true
+        woodpecker:
+          embedded: true
+          storage:
+            type: minio
+      minio:
+        enabled: true
+        mode: standalone
+        replicas: 1
+        persistence:
+          size: 20Gi
+        resources:
+          requests:
+            memory: 1Gi
+      etcd:
+        enabled: true
+        replicaCount: 1
+        persistence:
+          enabled: true
+      kafka:
+        enabled: false
+  # ---------------------------------------------------------------- gateway
+  - chartRepo: suse-ai-registry
+    chartName: litellm
+    chartVersion: 1.106.4
+    vendor: suse
+    releaseName: litellm
+    targetNamespace: private-assistant
+    values:
+      image:
+        registry: registry.suse.com
+        repository: ai/containers/litellm
+        tag: v1.106.4
+      # Fixed name: Open WebUI points at http://litellm:4000/v1.
+      fullnameOverride: litellm
+      masterkeySecretName: litellm-credentials
+      masterkeySecretKey: PROXY_MASTER_KEY
+      environmentSecrets:
+      - litellm-credentials
+      envVars:
+        PRESIDIO_ANALYZER_API_BASE: http://presidio-analyzer:3000
+        PRESIDIO_ANONYMIZER_API_BASE: http://presidio-anonymizer:3000
+        # No calls home: telemetry off, bundled model cost map.
+        LITELLM_TELEMETRY: "False"
+        LITELLM_LOCAL_MODEL_COST_MAP: "True"
+      proxy_config:
+        model_list:
+        - model_name: model-a
+          litellm_params:
+            model: openai/model-a
+            api_base: http://models-router-service/v1
+            api_key: local-model-no-auth
+            # Chat only: LiteLLM >= 1.100 also runs default_on guardrails on
+            # /v1/embeddings, which breaks RAG indexing.
+            guardrails:
+            - presidio-pii
+          model_info:
+            mode: chat
+            description: Qwen3-8B on SUSE vLLM (local)
+        - model_name: embedding-model
+          litellm_params:
+            model: openai/embedding-model
+            api_base: http://models-router-service/v1
+            api_key: local-model-no-auth
+          model_info:
+            mode: embedding
+        general_settings:
+          master_key: os.environ/PROXY_MASTER_KEY
+          store_model_in_db: false
+          store_prompts_in_spend_logs: false
+        litellm_settings:
+          drop_params: true
+          telemetry: false
+          callbacks:
+          - detect_prompt_injection
+          prompt_injection_params:
+            heuristics_check: true
+            similarity_check: true
+            reject_as_response: true
+        guardrails:
+        - guardrail_name: presidio-pii
+          litellm_params:
+            guardrail: presidio
+            mode: pre_call
+            default_on: false
+            # The model sees <PERSON>/<IBAN_CODE>; the answer gets the originals back.
+            output_parse_pii: true
+            # LiteLLM >= 1.100 defaults to "both", which masks the answer again.
+            presidio_filter_scope: input
+            presidio_language: en
+            presidio_analyzer_api_base: http://presidio-analyzer:3000
+            presidio_anonymizer_api_base: http://presidio-anonymizer:3000
+            pii_entities_config:
+              PERSON: MASK
+              IBAN_CODE: MASK
+              EMAIL_ADDRESS: MASK
+              PHONE_NUMBER: MASK
+              CREDIT_CARD: MASK
+              US_SSN: MASK
+              IP_ADDRESS: MASK
+      db:
+        deployStandalone: true
+        useExisting: false
+        database: litellm
+      postgresql:
+        architecture: standalone
+        auth:
+          database: litellm
+          username: litellm
+          password: ChangeMe-litellm-db-password
+          postgres-password: ChangeMe-litellm-db-password
+      migrationJob:
+        enabled: true
+      ingress:
+        enabled: false
+      # Microsoft Presidio (MIT): the PII analyzer and anonymizer LiteLLM calls.
+      extraResources:
+      - apiVersion: apps/v1
+        kind: Deployment
+        metadata:
+          name: presidio-analyzer
+          labels:
+            app.kubernetes.io/name: presidio-analyzer
+            app.kubernetes.io/part-of: private-assistant
+        spec:
+          replicas: 1
+          selector:
+            matchLabels:
+              app.kubernetes.io/name: presidio-analyzer
+          template:
+            metadata:
+              labels:
+                app.kubernetes.io/name: presidio-analyzer
+                app.kubernetes.io/part-of: private-assistant
+            spec:
+              automountServiceAccountToken: false
+              containers:
+              - name: presidio-analyzer
+                image: mcr.microsoft.com/presidio-analyzer:2.2.362
+                env:
+                - name: PORT
+                  value: "3000"
+                ports:
+                - name: http
+                  containerPort: 3000
+                readinessProbe:
+                  httpGet:
+                    path: /health
+                    port: http
+                  initialDelaySeconds: 20
+                  periodSeconds: 10
+                resources:
+                  requests:
+                    cpu: 250m
+                    memory: 1Gi
+                  limits:
+                    memory: 3Gi
+                securityContext:
+                  allowPrivilegeEscalation: false
+                  capabilities:
+                    drop:
+                    - ALL
+      - apiVersion: v1
+        kind: Service
+        metadata:
+          name: presidio-analyzer
+          labels:
+            app.kubernetes.io/name: presidio-analyzer
+        spec:
+          selector:
+            app.kubernetes.io/name: presidio-analyzer
+          ports:
+          - name: http
+            port: 3000
+            targetPort: http
+      - apiVersion: apps/v1
+        kind: Deployment
+        metadata:
+          name: presidio-anonymizer
+          labels:
+            app.kubernetes.io/name: presidio-anonymizer
+            app.kubernetes.io/part-of: private-assistant
+        spec:
+          replicas: 1
+          selector:
+            matchLabels:
+              app.kubernetes.io/name: presidio-anonymizer
+          template:
+            metadata:
+              labels:
+                app.kubernetes.io/name: presidio-anonymizer
+                app.kubernetes.io/part-of: private-assistant
+            spec:
+              automountServiceAccountToken: false
+              containers:
+              - name: presidio-anonymizer
+                image: mcr.microsoft.com/presidio-anonymizer:2.2.362
+                env:
+                - name: PORT
+                  value: "3000"
+                ports:
+                - name: http
+                  containerPort: 3000
+                readinessProbe:
+                  httpGet:
+                    path: /health
+                    port: http
+                  initialDelaySeconds: 5
+                  periodSeconds: 10
+                resources:
+                  requests:
+                    cpu: 100m
+                    memory: 256Mi
+                  limits:
+                    memory: 512Mi
+                securityContext:
+                  allowPrivilegeEscalation: false
+                  capabilities:
+                    drop:
+                    - ALL
+      - apiVersion: v1
+        kind: Service
+        metadata:
+          name: presidio-anonymizer
+          labels:
+            app.kubernetes.io/name: presidio-anonymizer
+        spec:
+          selector:
+            app.kubernetes.io/name: presidio-anonymizer
+          ports:
+          - name: http
+            port: 3000
+            targetPort: http
+  # ---------------------------------------------------------------- app
+  - chartRepo: application-collection
+    chartName: open-webui
+    chartVersion: 18.3.0
+    vendor: suse
+    releaseName: open-webui
+    targetNamespace: private-assistant
+    values:
+      ollama:
+        enabled: false
+      ollamaUrls: []
+      pipelines:
+        enabled: false
+      tika:
+        enabled: false
+      websocket:
+        manager: ""
+        redis:
+          enabled: false
+      # The model is behind the LiteLLM gateway, where the guardrails run.
+      enableOpenaiApi: true
+      openaiBaseApiUrl: http://litellm:4000/v1
+      openaiBaseApiUrls: []
+      openaiApiKey: ""
+      openaiApiKeyExistingSecret: litellm-credentials
+      openaiApiKeyExistingSecretKey: PROXY_MASTER_KEY
+      persistence:
+        enabled: true
+        provider: local
+        size: 10Gi
+      ingress:
+        enabled: true
+        class: ""
+        host: private-assistant.local
+        tls: true
+        annotations:
+          nginx.ingress.kubernetes.io/ssl-redirect: "true"
+          nginx.ingress.kubernetes.io/proxy-body-size: 50m
+      extraEnvVars:
+      # Access
+      - name: WEBUI_NAME
+        value: Private Assistant
+      - name: ENABLE_SIGNUP
+        value: "false"
+      - name: DEFAULT_USER_ROLE
+        value: pending
+      # Env always wins over settings saved in the DB, so the Blueprint is the truth.
+      - name: ENABLE_PERSISTENT_CONFIG
+        value: "False"
+      # Model
+      - name: ENABLE_OLLAMA_API
+        value: "false"
+      - name: DEFAULT_MODELS
+        value: model-a
+      - name: TASK_MODEL_EXTERNAL
+        value: model-a
+      # No background task prompts: faster answers, nothing extra through the guardrails.
+      - name: ENABLE_TITLE_GENERATION
+        value: "false"
+      - name: ENABLE_TAGS_GENERATION
+        value: "false"
+      - name: ENABLE_FOLLOW_UP_GENERATION
+        value: "false"
+      - name: ENABLE_AUTOCOMPLETE_GENERATION
+        value: "false"
+      - name: ENABLE_RETRIEVAL_QUERY_GENERATION
+        value: "false"
+      # Knowledge (RAG)
+      - name: VECTOR_DB
+        value: milvus
+      - name: MILVUS_URI
+        value: http://milvus:19530
+      - name: RAG_EMBEDDING_ENGINE
+        value: openai
+      - name: RAG_OPENAI_API_BASE_URL
+        value: http://litellm:4000/v1
+      - name: RAG_OPENAI_API_KEY
+        valueFrom:
+          secretKeyRef:
+            name: litellm-credentials
+            key: PROXY_MASTER_KEY
+      - name: RAG_EMBEDDING_MODEL
+        value: embedding-model
+      - name: RAG_EMBEDDING_BATCH_SIZE
+        value: "16"
+      # Hybrid search would download a reranker: keep it off.
+      - name: ENABLE_RAG_HYBRID_SEARCH
+        value: "false"
+      - name: RAG_TOP_K
+        value: "5"
+      # Plain RAG template: the default one's "Do not cite / Do not use" lines
+      # trip the gateway's prompt-injection heuristic. The chart runs env
+      # through tpl, so the placeholder is escaped; the pod gets {{CONTEXT}}.
+      - name: RAG_TEMPLATE
+        value: |
+          Answer the user's question using only the context below. Cite the source as [id] when the source has an id.
+          If the context has no answer, say so.
+
+          <context>
+          {{ "{{CONTEXT}}" }}
+          </context>
+      - name: ENABLE_RAG_LOCAL_WEB_FETCH
+        value: "false"
+      # Data residency
+      - name: ENABLE_WEB_SEARCH
+        value: "false"
+      - name: ENABLE_RAG_WEB_SEARCH
+        value: "false"
+      - name: ENABLE_IMAGE_GENERATION
+        value: "false"
+      - name: ENABLE_COMMUNITY_SHARING
+        value: "false"
+      - name: ENABLE_DIRECT_CONNECTIONS
+        value: "false"
+      - name: ANONYMIZED_TELEMETRY
+        value: "false"
+      - name: DO_NOT_TRACK
+        value: "true"
+      - name: SCARF_NO_ANALYTICS
+        value: "true"
+      - name: ENABLE_VERSION_UPDATE_CHECK
+        value: "false"
+      - name: OFFLINE_MODE
+        value: "true"
+      - name: HF_HUB_OFFLINE
+        value: "1"
+      - name: TRANSFORMERS_OFFLINE
+        value: "1"
+      - name: INSTALL_NLTK_DATASETS
+        value: "false"
+      # Data residency: no pod of the app (Open WebUI, LiteLLM, Presidio,
+      # Milvus) can reach anything outside the namespace except cluster DNS.
+      # The vLLM pods (part-of: vllm) are left out so they can download the
+      # model weights on first start; see the README to lock them too.
+      extraResources:
+      - apiVersion: networking.k8s.io/v1
+        kind: NetworkPolicy
+        metadata:
+          name: private-assistant-deny-external-egress
+          labels:
+            app.kubernetes.io/part-of: private-assistant
+          annotations:
+            ai-factory.suse.com/purpose: "Data residency: no traffic leaves the customer's infrastructure"
+        spec:
+          podSelector:
+            matchExpressions:
+            - key: app.kubernetes.io/part-of
+              operator: NotIn
+              values:
+              - vllm
+          policyTypes:
+          - Egress
+          egress:
+          - to:
+            - podSelector: {}
+          - to:
+            - namespaceSelector:
+                matchLabels:
+                  kubernetes.io/metadata.name: kube-system
+            ports:
+            - protocol: UDP
+              port: 53
+            - protocol: TCP
+              port: 53

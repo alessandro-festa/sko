@@ -1,0 +1,393 @@
+# Team Assistant 1.0.0, the app "before" the swap ("swap the model, keep the app").
+#
+# Open WebUI + Milvus + LiteLLM + SUSE vLLM, unmodified SUSE catalog charts, one
+# namespace. vLLM serves two chat models side by side plus an embedding model:
+#   model-a          Qwen/Qwen3-8B                      (Apache-2.0)
+#   model-b          utter-project/EuroLLM-9B-Instruct  (Apache-2.0, 24 EU languages)
+#   embedding-model  Qwen/Qwen3-Embedding-0.6B
+# The app only knows one model name, "assistant". The gateway's model_list maps
+# it to a real model. Version 1.1.0 changes exactly that one line
+# (model-a -> model-b); scripts/show-diff.sh proves it.
+#
+# Before installing: create the litellm-credentials Secret in the target
+# namespace (scripts/secrets.sh). Apply on the management cluster:
+#   kubectl apply -f blueprint/team-assistant-1.0.0.yaml
+apiVersion: ai-factory.suse.com/v1alpha1
+kind: Blueprint
+metadata:
+  name: team-assistant-1-0-0
+  labels:
+    ai-factory.suse.com/blueprint-name: team-assistant
+    ai-factory.suse.com/blueprint-version: 1.0.0
+spec:
+  source: Custom
+  displayName: Team Assistant
+  version: 1.0.0
+  description: |-
+    ACME's internal assistant: chat and company knowledge (RAG) for every team.
+    Open WebUI, Milvus, LiteLLM and SUSE vLLM from the SUSE catalog. Apps call
+    one stable model alias ("assistant"); the gateway decides which model
+    answers, so models can be swapped without touching the app.
+
+    Before installing: create the litellm-credentials Secret in the target
+    namespace (scripts/secrets.sh).
+  components:
+  # ---------------------------------------------------------------- models
+  - chartRepo: application-collection
+    chartName: vllm
+    chartVersion: 0.1.10
+    vendor: suse
+    releaseName: models
+    targetNamespace: team-assistant
+    values:
+      servingEngineSpec:
+        runtimeClassName: nvidia
+        strategy:
+          type: Recreate
+        # Sized for one 80 GB-class GPU shared by all three models (GPU
+        # time-slicing), or one GPU per model. Lower gpuMemoryUtilization on
+        # smaller GPUs.
+        modelSpec:
+        - name: model-a
+          registry: dp.apps.rancher.io
+          repository: containers/vllm-openai
+          tag: 0.19.0-5.20
+          modelURL: Qwen/Qwen3-8B
+          replicaCount: 1
+          requestCPU: 2
+          requestMemory: 16Gi
+          requestGPU: 1
+          pvcStorage: 40Gi
+          vllmConfig:
+            maxModelLen: 32768
+            gpuMemoryUtilization: 0.4
+            extraArgs:
+            - --served-model-name
+            - model-a
+            - --reasoning-parser
+            - qwen3
+        - name: model-b
+          registry: dp.apps.rancher.io
+          repository: containers/vllm-openai
+          tag: 0.19.0-5.20
+          modelURL: utter-project/EuroLLM-9B-Instruct
+          replicaCount: 1
+          requestCPU: 2
+          requestMemory: 16Gi
+          requestGPU: 1
+          pvcStorage: 40Gi
+          vllmConfig:
+            # EuroLLM-9B's context window.
+            maxModelLen: 4096
+            gpuMemoryUtilization: 0.4
+            extraArgs:
+            - --served-model-name
+            - model-b
+        - name: embed
+          registry: dp.apps.rancher.io
+          repository: containers/vllm-openai
+          tag: 0.19.0-5.20
+          modelURL: Qwen/Qwen3-Embedding-0.6B
+          replicaCount: 1
+          requestCPU: 1
+          requestMemory: 8Gi
+          requestGPU: 1
+          pvcStorage: 10Gi
+          vllmConfig:
+            runner: pooling
+            convert: embed
+            maxModelLen: 8192
+            gpuMemoryUtilization: 0.1
+            extraArgs:
+            - --served-model-name
+            - embedding-model
+      routerSpec:
+        enableRouter: true
+        serviceType: ClusterIP
+  # ---------------------------------------------------------------- vectors
+  - chartRepo: application-collection
+    chartName: milvus
+    chartVersion: 5.0.25
+    vendor: suse
+    releaseName: milvus
+    targetNamespace: team-assistant
+    values:
+      # Fixed name: Open WebUI points at http://milvus:19530.
+      fullnameOverride: milvus
+      cluster:
+        enabled: false
+      standalone:
+        replicas: 1
+        messageQueue: woodpecker
+        persistence:
+          enabled: true
+          mountPath: /var/lib/milvus
+          persistentVolumeClaim:
+            accessModes: ReadWriteOnce
+            size: 20Gi
+      streaming:
+        enabled: true
+        woodpecker:
+          embedded: true
+          storage:
+            type: minio
+      minio:
+        enabled: true
+        mode: standalone
+        replicas: 1
+        persistence:
+          size: 20Gi
+        resources:
+          requests:
+            memory: 1Gi
+      etcd:
+        enabled: true
+        replicaCount: 1
+        persistence:
+          enabled: true
+      kafka:
+        enabled: false
+  # ---------------------------------------------------------------- gateway
+  - chartRepo: suse-ai-registry
+    chartName: litellm
+    chartVersion: 1.106.4
+    vendor: suse
+    releaseName: litellm
+    targetNamespace: team-assistant
+    values:
+      image:
+        registry: registry.suse.com
+        repository: ai/containers/litellm
+        tag: v1.106.4
+      # Fixed name: Open WebUI points at http://litellm:4000/v1.
+      fullnameOverride: litellm
+      masterkeySecretName: litellm-credentials
+      masterkeySecretKey: PROXY_MASTER_KEY
+      environmentSecrets:
+      - litellm-credentials
+      envVars:
+        # No calls home: telemetry off, bundled model cost map.
+        LITELLM_TELEMETRY: "False"
+        LITELLM_LOCAL_MODEL_COST_MAP: "True"
+      # A change here changes the chart's checksum/config annotation, so a swap
+      # restarts only the gateway.
+      proxy_config:
+        model_list:
+        # The alias every app calls. THE ACTIVE MODEL IS THIS ONE LINE.
+        - model_name: assistant
+          litellm_params:
+            model: openai/model-a
+            api_base: http://models-router-service/v1
+            api_key: local-model-no-auth
+          model_info:
+            mode: chat
+        # Every model also by its own name, to compare them side by side.
+        - model_name: model-a
+          litellm_params:
+            model: openai/model-a
+            api_base: http://models-router-service/v1
+            api_key: local-model-no-auth
+          model_info:
+            mode: chat
+            description: Qwen3-8B on SUSE vLLM (Apache-2.0)
+        - model_name: model-b
+          litellm_params:
+            model: openai/model-b
+            api_base: http://models-router-service/v1
+            api_key: local-model-no-auth
+          model_info:
+            mode: chat
+            description: EuroLLM-9B-Instruct on SUSE vLLM (Apache-2.0)
+        # Embeddings: independent of the chat model, so a swap never re-indexes.
+        - model_name: embedding-model
+          litellm_params:
+            model: openai/embedding-model
+            api_base: http://models-router-service/v1
+            api_key: local-model-no-auth
+          model_info:
+            mode: embedding
+        general_settings:
+          master_key: os.environ/PROXY_MASTER_KEY
+          store_model_in_db: false
+          store_prompts_in_spend_logs: false
+        litellm_settings:
+          drop_params: true
+          telemetry: false
+      db:
+        deployStandalone: true
+        useExisting: false
+        database: litellm
+      postgresql:
+        architecture: standalone
+        auth:
+          database: litellm
+          username: litellm
+          password: ChangeMe-litellm-db-password
+          postgres-password: ChangeMe-litellm-db-password
+      migrationJob:
+        enabled: true
+      ingress:
+        enabled: false
+  # ---------------------------------------------------------------- app
+  - chartRepo: application-collection
+    chartName: open-webui
+    chartVersion: 18.3.0
+    vendor: suse
+    releaseName: open-webui
+    targetNamespace: team-assistant
+    values:
+      ollama:
+        enabled: false
+      ollamaUrls: []
+      pipelines:
+        enabled: false
+      tika:
+        enabled: false
+      websocket:
+        manager: ""
+        redis:
+          enabled: false
+      # The model is behind the LiteLLM gateway, where the guardrails run.
+      enableOpenaiApi: true
+      openaiBaseApiUrl: http://litellm:4000/v1
+      openaiBaseApiUrls: []
+      openaiApiKey: ""
+      openaiApiKeyExistingSecret: litellm-credentials
+      openaiApiKeyExistingSecretKey: PROXY_MASTER_KEY
+      persistence:
+        enabled: true
+        provider: local
+        size: 10Gi
+      ingress:
+        enabled: true
+        class: ""
+        host: team-assistant.local
+        tls: true
+        annotations:
+          nginx.ingress.kubernetes.io/ssl-redirect: "true"
+          nginx.ingress.kubernetes.io/proxy-body-size: 50m
+      extraEnvVars:
+      # Access
+      - name: WEBUI_NAME
+        value: ACME Assistant
+      - name: ENABLE_SIGNUP
+        value: "false"
+      - name: DEFAULT_USER_ROLE
+        value: pending
+      # Env always wins over settings saved in the DB, so the Blueprint is the truth.
+      - name: ENABLE_PERSISTENT_CONFIG
+        value: "False"
+      # Model
+      - name: ENABLE_OLLAMA_API
+        value: "false"
+      - name: DEFAULT_MODELS
+        value: assistant
+      - name: TASK_MODEL_EXTERNAL
+        value: assistant
+      # No background task prompts: faster answers, nothing extra through the guardrails.
+      - name: ENABLE_TITLE_GENERATION
+        value: "false"
+      - name: ENABLE_TAGS_GENERATION
+        value: "false"
+      - name: ENABLE_FOLLOW_UP_GENERATION
+        value: "false"
+      - name: ENABLE_AUTOCOMPLETE_GENERATION
+        value: "false"
+      - name: ENABLE_RETRIEVAL_QUERY_GENERATION
+        value: "false"
+      # Knowledge (RAG)
+      - name: VECTOR_DB
+        value: milvus
+      - name: MILVUS_URI
+        value: http://milvus:19530
+      - name: RAG_EMBEDDING_ENGINE
+        value: openai
+      - name: RAG_OPENAI_API_BASE_URL
+        value: http://litellm:4000/v1
+      - name: RAG_OPENAI_API_KEY
+        valueFrom:
+          secretKeyRef:
+            name: litellm-credentials
+            key: PROXY_MASTER_KEY
+      - name: RAG_EMBEDDING_MODEL
+        value: embedding-model
+      - name: RAG_EMBEDDING_BATCH_SIZE
+        value: "16"
+      # Hybrid search would download a reranker: keep it off.
+      - name: ENABLE_RAG_HYBRID_SEARCH
+        value: "false"
+      - name: RAG_TOP_K
+        value: "5"
+      # Plain RAG template: the default one's "Do not cite / Do not use" lines
+      # trip the gateway's prompt-injection heuristic. The chart runs env
+      # through tpl, so the placeholder is escaped; the pod gets {{CONTEXT}}.
+      - name: RAG_TEMPLATE
+        value: |
+          Answer the user's question using only the context below. Cite the source as [id] when the source has an id.
+          If the context has no answer, say so.
+
+          <context>
+          {{ "{{CONTEXT}}" }}
+          </context>
+      - name: ENABLE_RAG_LOCAL_WEB_FETCH
+        value: "false"
+      # Data residency
+      - name: ENABLE_WEB_SEARCH
+        value: "false"
+      - name: ENABLE_RAG_WEB_SEARCH
+        value: "false"
+      - name: ENABLE_IMAGE_GENERATION
+        value: "false"
+      - name: ENABLE_COMMUNITY_SHARING
+        value: "false"
+      - name: ENABLE_DIRECT_CONNECTIONS
+        value: "false"
+      - name: ANONYMIZED_TELEMETRY
+        value: "false"
+      - name: DO_NOT_TRACK
+        value: "true"
+      - name: SCARF_NO_ANALYTICS
+        value: "true"
+      - name: ENABLE_VERSION_UPDATE_CHECK
+        value: "false"
+      - name: OFFLINE_MODE
+        value: "true"
+      - name: HF_HUB_OFFLINE
+        value: "1"
+      - name: TRANSFORMERS_OFFLINE
+        value: "1"
+      - name: INSTALL_NLTK_DATASETS
+        value: "false"
+      # Data residency: no pod of the app (Open WebUI, LiteLLM, Milvus) can reach anything outside the namespace except cluster DNS.
+      # The vLLM pods (part-of: vllm) are left out so they can download the
+      # model weights on first start; see the README to lock them too.
+      extraResources:
+      - apiVersion: networking.k8s.io/v1
+        kind: NetworkPolicy
+        metadata:
+          name: team-assistant-deny-external-egress
+          labels:
+            app.kubernetes.io/part-of: team-assistant
+          annotations:
+            ai-factory.suse.com/purpose: "Data residency: no traffic leaves the customer's infrastructure"
+        spec:
+          podSelector:
+            matchExpressions:
+            - key: app.kubernetes.io/part-of
+              operator: NotIn
+              values:
+              - vllm
+          policyTypes:
+          - Egress
+          egress:
+          - to:
+            - podSelector: {}
+          - to:
+            - namespaceSelector:
+                matchLabels:
+                  kubernetes.io/metadata.name: kube-system
+            ports:
+            - protocol: UDP
+              port: 53
+            - protocol: TCP
+              port: 53
